@@ -95,6 +95,9 @@ constexpr char kDefaultMissionStateTopic[] =
     "/indooruav_core/state_machine/state";
 constexpr char kDefaultTrackerStatusTopic[] =
     "/indooruav_controller/waypoint_tracker/status";
+// waypoint_tracker 的 stop_arrived（std_msgs/UInt32）
+// 注意：indooruav_waypoint/config 里把它配成了 /Odometry_waypointsid
+constexpr char kDefaultStopArrivedTopic[] = "/Odometry_waypointsid";
 
 constexpr char kDefaultCmdVelTopic[] =
     "indooruav_controller/waypoint_tracker/cmd_vel";
@@ -237,6 +240,9 @@ void ControllerHardware::LoadParameters() {
     node_handle_.param<std::string>("/indooruav_controller/topics/tracker_status",
                                     tracker_status_topic_,
                                     kDefaultTrackerStatusTopic);
+    node_handle_.param<std::string>("/indooruav_controller/topics/stop_arrived",
+                                    stop_arrived_topic_,
+                                    kDefaultStopArrivedTopic);
     node_handle_.param<double>("/indooruav_controller/parameters/mission_state_rate_hz",
                                mission_state_rate_hz_,
                                1.0);
@@ -408,6 +414,11 @@ void ControllerHardware::CreateSubscribersAndTimers() {
         mission_state_topic_, 1, &ControllerHardware::OnMissionStateMsg, this);
     tracker_status_subscriber_ = node_handle_.subscribe<std_msgs::String>(
         tracker_status_topic_, 1, &ControllerHardware::OnTrackerStatusMsg, this);
+
+    // ★ 航点到位：转成 0x79 主动通知遥控器抓图
+    //   队列深度 5，避免连点到时丢事件；回调里只做编码+发送，不阻塞
+    stop_arrived_subscriber_ = node_handle_.subscribe<std_msgs::UInt32>(
+        stop_arrived_topic_, 5, &ControllerHardware::OnStopArrivedMsg, this);
 
     mission_state_timer_ = node_handle_.createTimer(
         ros::Duration(1.0 / mission_state_rate_hz_),
@@ -831,6 +842,37 @@ void ControllerHardware::OnMissionStateMsg(const std_msgs::String::ConstPtr& mes
     ROS_WARN_THROTTLE(10.0,
                       "[ControllerHardware] unknown mission state string: '%s'",
                       message->data.c_str());
+}
+
+// 航点到位 → 通知遥控器抓图。
+//
+// waypoint_tracker 只在"需要停留的航点"发布 stop_arrived，返航方向刻意不发布，
+// 所以这里不需要再判断方向，收到就是正向到点。
+// 回调里只做编码 + 塞进低速通道，抓图和上传全部由遥控器侧完成。
+void ControllerHardware::OnStopArrivedMsg(const std_msgs::UInt32::ConstPtr& message) {
+    const uint16_t stop_number = static_cast<uint16_t>(message->data);
+    if (stop_number == 0) {
+        return;
+    }
+
+    drone_comm::WpArrivedPayload payload{};
+    payload.stop_number = stop_number;
+    payload.wp_index = static_cast<uint16_t>(
+        mission_wp_index_.load(std::memory_order_relaxed));
+
+    uint8_t buf[4 + drone_comm::WP_ARRIVED_PAYLOAD_LEN];
+    const uint8_t len = drone_comm::encode_payload(drone_comm::CMD_WP_ARRIVED,
+                                                  &payload,
+                                                  sizeof(payload),
+                                                  buf,
+                                                  sizeof(buf));
+    if (len == 0) {
+        ROS_WARN("[WP_ARRIVED] encode failed, stop=%u", stop_number);
+        return;
+    }
+
+    SendFrame(buf, len);
+    ROS_INFO("[WP_ARRIVED] notify RC: stop=%u index=%u", stop_number, payload.wp_index);
 }
 
 // 追踪器状态 JSON 解析：{"state":"RUNNING","index":3,"total":12,"reverse":false}

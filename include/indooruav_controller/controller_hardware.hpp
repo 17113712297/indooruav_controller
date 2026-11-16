@@ -13,6 +13,7 @@
 #include <geometry_msgs/Twist.h>
 #include <ros/ros.h>
 #include <std_msgs/String.h>
+#include <std_msgs/UInt32.h>
 #include <std_srvs/Empty.h>
 #include <std_srvs/Trigger.h>
 
@@ -88,6 +89,14 @@ constexpr uint8_t CMD_SETTINGS_RESTART_HTTP = 0x74; // Android→ROS: 重启 HTT
 constexpr uint8_t CMD_PAUSE  = 0x75;
 constexpr uint8_t CMD_RESUME = 0x76;
 constexpr uint8_t CMD_RETURN = 0x77;
+
+// ★ 航点到位事件 (0x79) —— ROS→RC
+//   payload: [stop_number:uint16][wp_index:uint16]（小端）
+//   waypoint_tracker 的 stop_arrived 到达停留点时发一帧，
+//   遥控器收到就抓一张图传画面，停录后随视频一起上传。
+//   返航方向刻意不发布 stop_arrived，所以这里天然不会误触发。
+constexpr uint8_t CMD_WP_ARRIVED = 0x79;
+constexpr uint8_t WP_ARRIVED_PAYLOAD_LEN = 4;
 
 // ★ 任务状态上报 (0x93) —— ROS→RC
 //   payload: [state:1][wp_index:1][wp_total:1][reserved:1]
@@ -198,6 +207,11 @@ struct MissionStatePayload {
     uint8_t wp_total;
     uint8_t reserved;
 };
+
+struct WpArrivedPayload {
+    uint16_t stop_number;
+    uint16_t wp_index;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(VelPayload) == 16, "VelPayload must be 16 bytes");
@@ -210,6 +224,8 @@ static_assert(sizeof(CamZoomPayload) == 8, "CamZoomPayload must be 8 bytes");
 static_assert(sizeof(AuxLightPayload) == 1, "AuxLightPayload must be 1 byte");
 static_assert(sizeof(MissionStatePayload) == MISSION_STATE_PAYLOAD_LEN,
               "MissionStatePayload must be 4 bytes");
+static_assert(sizeof(WpArrivedPayload) == WP_ARRIVED_PAYLOAD_LEN,
+              "WpArrivedPayload must be 4 bytes");
 
 inline uint8_t encode_simple(uint8_t cmd, uint8_t* buf, uint8_t buf_len) {
     if (buf_len < 4) {
@@ -365,6 +381,8 @@ private:
     // ★ 任务控制：状态机状态 → 0x93 帧回传遥控器
     void OnMissionStateMsg(const std_msgs::String::ConstPtr& message);
     void OnTrackerStatusMsg(const std_msgs::String::ConstPtr& message);
+    /** 航点到位：转成 0x79 主动告知遥控器，由遥控器抓图 */
+    void OnStopArrivedMsg(const std_msgs::UInt32::ConstPtr& message);
     void OnMissionStateTimer(const ros::TimerEvent& event);
     void SendMissionState();
     bool HandleMissionCommand(uint8_t cmd);
@@ -476,6 +494,8 @@ private:
 
     std::string mission_state_topic_;
     std::string tracker_status_topic_;
+    /** waypoint_tracker 的到位话题（std_msgs/UInt32 = stop_number） */
+    std::string stop_arrived_topic_;
 
     // ★ 建图模式
     std::string mode_command_service_name_;
@@ -522,6 +542,7 @@ private:
 
     ros::Subscriber mission_state_subscriber_;
     ros::Subscriber tracker_status_subscriber_;
+    ros::Subscriber stop_arrived_subscriber_;
     ros::Timer      mission_state_timer_;
 
     // 状态缓存：由 ROS 回调写入，定时器读取后打包成 0x93 帧
