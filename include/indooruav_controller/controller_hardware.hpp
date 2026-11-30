@@ -26,6 +26,7 @@
 #include <indooruav_msgs/GimbalAngle.h>
 #include <indooruav_msgs/GimbalYawFollow.h>
 #include <indooruav_msgs/ModeCommand.h>
+#include <indooruav_msgs/RecordWaypointPitch.h>
 
 namespace drone_comm {
 
@@ -90,12 +91,11 @@ constexpr uint8_t CMD_PAUSE  = 0x75;
 constexpr uint8_t CMD_RESUME = 0x76;
 constexpr uint8_t CMD_RETURN = 0x77;
 
-// ★ 航点到位事件 (0x79) —— ROS→RC
-//   payload: [stop_number:uint16][wp_index:uint16]（小端）
-//   waypoint_tracker 的 stop_arrived 到达停留点时发一帧，
-//   遥控器收到就抓一张图传画面，停录后随视频一起上传。
-//   返航方向刻意不发布 stop_arrived，所以这里天然不会误触发。
+// 航点停留动作 (0x79) ROS→RC；抓帧完成后 RC 用 0x7A 返回序号。
+// payload: [stop:u16][index:u16][sequence:u32][has_pitch:u8][pitch:f32]，小端。
 constexpr uint8_t CMD_WP_ARRIVED = 0x79;
+constexpr uint8_t CMD_CRUISE_PITCH_POLICY = 0x78;
+constexpr uint8_t CMD_WP_ACTION_DONE = 0x7A;
 constexpr uint8_t WP_ARRIVED_PAYLOAD_LEN = 4;
 
 // ★ 任务状态上报 (0x93) —— ROS→RC
@@ -383,6 +383,7 @@ private:
     void OnTrackerStatusMsg(const std_msgs::String::ConstPtr& message);
     /** 航点到位：转成 0x79 主动告知遥控器，由遥控器抓图 */
     void OnStopArrivedMsg(const std_msgs::UInt32::ConstPtr& message);
+    void OnStopActionMsg(const std_msgs::String::ConstPtr& message);
     void OnMissionStateTimer(const ros::TimerEvent& event);
     void SendMissionState();
     bool HandleMissionCommand(uint8_t cmd);
@@ -476,6 +477,7 @@ private:
     std::string hover_complete_service_name_;
 
     std::string waypoint_record_service_name_;
+    std::string waypoint_record_pitch_service_name_;
     std::string waypoint_save_service_name_;
     std::string waypoint_clear_service_name_;
 
@@ -526,6 +528,7 @@ private:
     ros::ServiceClient land_complete_client_;
     ros::ServiceClient hover_complete_client_;
     ros::ServiceClient waypoint_record_client_;
+    ros::ServiceClient waypoint_record_pitch_client_;
     ros::ServiceClient waypoint_save_client_;
     ros::ServiceClient waypoint_clear_client_;
     ros::ServiceClient check_passed_client_;
@@ -543,6 +546,8 @@ private:
     ros::Subscriber mission_state_subscriber_;
     ros::Subscriber tracker_status_subscriber_;
     ros::Subscriber stop_arrived_subscriber_;
+    ros::Subscriber stop_action_subscriber_;
+    ros::Publisher stop_action_done_publisher_;
     ros::Timer      mission_state_timer_;
 
     // 状态缓存：由 ROS 回调写入，定时器读取后打包成 0x93 帧

@@ -25,6 +25,7 @@ indooruav_controller:
     hover_complete:   "indooruav_core/state_machine_event/hover_complete"
 
     waypoint_record: "indooruav_controller/waypoint_recorder/record"
+    waypoint_record_pitch: "indooruav_controller/waypoint_recorder/record_pitch"
     waypoint_save:   "indooruav_controller/waypoint_recorder/save"
     waypoint_clear:  "indooruav_controller/waypoint_recorder/clear"
     http_upload_image_bytes: "/indooruav_http/upload_image_bytes"

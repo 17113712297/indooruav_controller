@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -191,6 +192,9 @@ void ControllerHardware::LoadParameters() {
     node_handle_.param<std::string>("/indooruav_controller/services/waypoint_record",
                                     waypoint_record_service_name_,
                                     kDefaultWaypointRecordService);
+    node_handle_.param<std::string>("/indooruav_controller/services/waypoint_record_pitch",
+                                    waypoint_record_pitch_service_name_,
+                                    std::string("indooruav_controller/waypoint_recorder/record_pitch"));
     node_handle_.param<std::string>("/indooruav_controller/services/waypoint_save",
                                     waypoint_save_service_name_,
                                     kDefaultWaypointSaveService);
@@ -372,6 +376,8 @@ void ControllerHardware::CreateServiceClients() {
 
     waypoint_record_client_ =
         node_handle_.serviceClient<std_srvs::Trigger>(waypoint_record_service_name_);
+    waypoint_record_pitch_client_ = node_handle_.serviceClient<indooruav_msgs::RecordWaypointPitch>(
+        waypoint_record_pitch_service_name_);
     waypoint_save_client_ =
         node_handle_.serviceClient<std_srvs::Trigger>(waypoint_save_service_name_);
     waypoint_clear_client_ =
@@ -417,8 +423,11 @@ void ControllerHardware::CreateSubscribersAndTimers() {
 
     // ★ 航点到位：转成 0x79 主动通知遥控器抓图
     //   队列深度 5，避免连点到时丢事件；回调里只做编码+发送，不阻塞
-    stop_arrived_subscriber_ = node_handle_.subscribe<std_msgs::UInt32>(
-        stop_arrived_topic_, 5, &ControllerHardware::OnStopArrivedMsg, this);
+    stop_action_subscriber_ = node_handle_.subscribe<std_msgs::String>(
+        "indooruav_controller/waypoint_tracker/stop_action", 5,
+        &ControllerHardware::OnStopActionMsg, this);
+    stop_action_done_publisher_ = node_handle_.advertise<std_msgs::UInt32>(
+        "indooruav_controller/waypoint_tracker/stop_action_done", 5);
 
     mission_state_timer_ = node_handle_.createTimer(
         ros::Duration(1.0 / mission_state_rate_hz_),
@@ -457,6 +466,32 @@ void ControllerHardware::OnRecvFromMsdk(const uint8_t* data, uint16_t len) {
         return;
     }
 
+    if (frame.cmd == drone_comm::CMD_WP_ACTION_DONE && frame.len == 4) {
+        std_msgs::UInt32 msg;
+        std::memcpy(&msg.data, frame.payload, sizeof(msg.data));
+        stop_action_done_publisher_.publish(msg);
+        return;
+    }
+
+    if (frame.cmd == drone_comm::CMD_CRUISE_PITCH_POLICY && frame.len == 5) {
+        float pitch = 0.0f;
+        std::memcpy(&pitch, frame.payload + 1, sizeof(pitch));
+        const bool valid = std::isfinite(pitch) && pitch >= -90.0f &&
+                           pitch <= 35.0f && frame.payload[0] <= 1;
+        if (valid) {
+            node_handle_.setParam("/indooruav_waypoint/waypoint_tracker/global_pitch_override",
+                                  frame.payload[0] == 1);
+            node_handle_.setParam("/indooruav_waypoint/waypoint_tracker/global_pitch_deg",
+                                  static_cast<double>(pitch));
+        }
+        uint8_t ack[6] = {drone_comm::FRAME_HEADER, drone_comm::CMD_ACK, 2,
+                          drone_comm::CMD_CRUISE_PITCH_POLICY,
+                          valid ? drone_comm::ACK_OK : drone_comm::ACK_FAIL, 0};
+        ack[5] = ack[0] ^ ack[1] ^ ack[2] ^ ack[3] ^ ack[4];
+        SendFrame(ack, sizeof(ack));
+        return;
+    }
+
     if (frame.cmd == drone_comm::CMD_ACK_TAKEOFF_COMPLETE) {
         SetVelForwardingEnabled(true);
         NotifyTakeoffComplete();
@@ -476,10 +511,20 @@ void ControllerHardware::OnRecvFromMsdk(const uint8_t* data, uint16_t len) {
     }
 
     if (frame.cmd == drone_comm::CMD_RECORD_WAYPOINT) {
-        std_srvs::Trigger service;
-        const bool ok = waypoint_record_client_.call(service);
-        const uint8_t status = (ok && service.response.success) ? drone_comm::ACK_OK
-                                                                : drone_comm::ACK_FAIL;
+        bool recorded = false;
+        if (frame.len == 4) {
+            float pitch = 0.0f;
+            std::memcpy(&pitch, frame.payload, sizeof(pitch));
+            if (std::isfinite(pitch)) {
+                indooruav_msgs::RecordWaypointPitch service;
+                service.request.pitch = pitch;
+                recorded = waypoint_record_pitch_client_.call(service) && service.response.success;
+            }
+        } else if (frame.len == 0) {
+            std_srvs::Trigger service;
+            recorded = waypoint_record_client_.call(service) && service.response.success;
+        }
+        const uint8_t status = recorded ? drone_comm::ACK_OK : drone_comm::ACK_FAIL;
         uint8_t ack_frame[6];
         ack_frame[0] = drone_comm::FRAME_HEADER;
         ack_frame[1] = drone_comm::CMD_ACK;
@@ -849,6 +894,30 @@ void ControllerHardware::OnMissionStateMsg(const std_msgs::String::ConstPtr& mes
 // waypoint_tracker 只在"需要停留的航点"发布 stop_arrived，返航方向刻意不发布，
 // 所以这里不需要再判断方向，收到就是正向到点。
 // 回调里只做编码 + 塞进低速通道，抓图和上传全部由遥控器侧完成。
+void ControllerHardware::OnStopActionMsg(const std_msgs::String::ConstPtr& message) {
+    unsigned seq = 0, stop = 0, index = 0, valid = 0;
+    float pitch = 0.0f;
+    if (std::sscanf(message->data.c_str(), "%u,%u,%u,%u,%f",
+                    &seq, &stop, &index, &valid, &pitch) != 5 ||
+        stop == 0 || stop > 65535 || index > 65535 || valid > 1 ||
+        (valid && !std::isfinite(pitch))) {
+        ROS_WARN("[WP_ACTION] malformed request: %s", message->data.c_str());
+        return;
+    }
+    uint8_t payload[13]{};
+    const uint16_t stop16 = static_cast<uint16_t>(stop);
+    const uint16_t index16 = static_cast<uint16_t>(index);
+    std::memcpy(payload, &stop16, 2);
+    std::memcpy(payload + 2, &index16, 2);
+    std::memcpy(payload + 4, &seq, 4);
+    payload[8] = static_cast<uint8_t>(valid);
+    std::memcpy(payload + 9, &pitch, 4);
+    uint8_t buf[17]{};
+    const uint8_t len = drone_comm::encode_payload(drone_comm::CMD_WP_ARRIVED,
+                                                    payload, sizeof(payload), buf, sizeof(buf));
+    if (len) SendFrame(buf, len);
+}
+
 void ControllerHardware::OnStopArrivedMsg(const std_msgs::UInt32::ConstPtr& message) {
     const uint16_t stop_number = static_cast<uint16_t>(message->data);
     if (stop_number == 0) {
