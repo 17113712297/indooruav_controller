@@ -27,6 +27,7 @@
 #include <mavros_msgs/PositionTarget.h>
 #include <mavros_msgs/SetMode.h>
 #include <mavros_msgs/State.h>
+#include <nav_msgs/Odometry.h>
 #include <std_srvs/Empty.h>
 
 namespace indooruav_controller {
@@ -49,6 +50,12 @@ private:
 
     void StateCallback(const mavros_msgs::State::ConstPtr& msg);
     void LocalPoseCallback(const geometry_msgs::PoseStamped::ConstPtr& msg);
+    void WaypointOdometryCallback(const nav_msgs::Odometry::ConstPtr& msg);
+
+    bool WaypointPoseIsFresh(const ros::Time& now) const;
+    bool TakeoffStartIsReady(const ros::Time& now) const;
+    bool LocalPoseIsFresh(const ros::Time& now) const;
+    void ResetWaypointFlight();
 
     bool TakeoffCallback(std_srvs::Empty::Request& req, std_srvs::Empty::Response& res);
     bool LandCallback(std_srvs::Empty::Request& req, std_srvs::Empty::Response& res);
@@ -86,6 +93,11 @@ private:
     std::string setpoint_raw_topic_;      // setpoint_raw/local（PositionTarget）
     std::string mavros_state_topic_;
     std::string local_pose_topic_;
+    std::string waypoint_odometry_topic_;
+    std::string waypoint_odometry_frame_;
+    double waypoint_start_x_ = 0.0;
+    double waypoint_start_y_ = 0.0;
+    bool relative_takeoff_ = false;
     std::string mavros_arming_service_;
     std::string mavros_set_mode_service_;
     double      vel_send_rate_hz_      = 30.0;
@@ -103,6 +115,7 @@ private:
 
     ros::Subscriber mavros_state_sub_;
     ros::Subscriber local_pose_sub_;
+    ros::Subscriber waypoint_odometry_sub_;
     ros::Subscriber cmd_vel_sub_;
     ros::Publisher  cmd_vel_pub_;         // TwistStamped → setpoint_velocity/cmd_vel（ENU，frame_id=map）
     ros::Publisher  setpoint_raw_pub_;    // PositionTarget → setpoint_raw/local
@@ -115,6 +128,8 @@ private:
     // 当前本地位姿（ENU，由 local_position/pose 持续更新）
     geometry_msgs::PoseStamped current_local_pose_;
     bool                       has_local_pose_         = false;
+    nav_msgs::Odometry::ConstPtr waypoint_odometry_;
+    ros::Time                   last_velocity_stamp_;
 
     // 悬停锚点（速度为零时发位置 setpoint 到此处）
     geometry_msgs::Point       hover_position_;        // ENU
@@ -124,6 +139,7 @@ private:
     geometry_msgs::Twist       latest_vel_;
     bool                       vel_forwarding_enabled_ = false;
     bool                       prev_vel_zero_          = true;
+    bool                       waypoint_takeoff_reached_ = false;
 };
 
 }  // namespace indooruav_controller

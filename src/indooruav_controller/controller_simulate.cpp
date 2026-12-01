@@ -22,6 +22,29 @@
 
 namespace indooruav_controller {
 
+namespace {
+constexpr double kWaypointStartRadiusM = 0.6;
+constexpr double kWaypointGroundToleranceM = 0.35;
+constexpr double kWaypointTakeoffToleranceM = 0.15;
+constexpr double kPoseTimeoutS = 0.5;
+constexpr double kVelocityTimeoutS = 0.4;
+constexpr double kClockSkewToleranceS = 0.05;
+
+bool FreshStamp(const ros::Time& stamp, const ros::Time& now, double timeout) {
+    const double age = (now - stamp).toSec();
+    return !stamp.isZero() && age >= -kClockSkewToleranceS && age <= timeout;
+}
+
+bool FinitePosition(const geometry_msgs::Point& position) {
+    return std::isfinite(position.x) && std::isfinite(position.y) && std::isfinite(position.z);
+}
+
+bool FiniteVelocity(const geometry_msgs::Twist& velocity) {
+    return std::isfinite(velocity.linear.x) && std::isfinite(velocity.linear.y) &&
+           std::isfinite(velocity.linear.z) && std::isfinite(velocity.angular.z);
+}
+}  // namespace
+
 // =============================================================================
 // 构造 / 析构
 // =============================================================================
@@ -43,8 +66,13 @@ ControllerSimulate::ControllerSimulate(ros::NodeHandle& node_handle)
 
     vel_send_timer_.start();
 
-    ROS_INFO("[ControllerSimulate] initialized (GPS mode, body-frame velocity control).");
-    ROS_INFO("[ControllerSimulate] NOTE: ensure PX4 param COM_RCL_EXCEPT=4 is set.");
+    if (waypoint_odometry_topic_.empty()) {
+        ROS_INFO("[ControllerSimulate] initialized (GPS mode, body-frame velocity control).");
+        ROS_INFO("[ControllerSimulate] NOTE: ensure PX4 param COM_RCL_EXCEPT=4 is set.");
+    } else {
+        ROS_INFO_STREAM("[ControllerSimulate] Waiting for explicit takeoff. Waypoint odometry: "
+                        << waypoint_odometry_topic_);
+    }
 }
 
 ControllerSimulate::~ControllerSimulate() {
@@ -56,6 +84,13 @@ ControllerSimulate::~ControllerSimulate() {
 // =============================================================================
 
 void ControllerSimulate::LoadParameters() {
+    ros::NodeHandle private_node_handle("~");
+    private_node_handle.param<std::string>("waypoint_odometry_topic", waypoint_odometry_topic_, "");
+    private_node_handle.param<std::string>("waypoint_odometry_frame", waypoint_odometry_frame_, "map");
+    private_node_handle.param("waypoint_start_x", waypoint_start_x_, 0.0);
+    private_node_handle.param("waypoint_start_y", waypoint_start_y_, 0.0);
+    private_node_handle.param("relative_takeoff", relative_takeoff_, false);
+
     node_handle_.param<std::string>("/indooruav_controller/simulate/services/takeoff",
                                     takeoff_service_name_, "indooruav_controller/controller_simulate/takeoff");
     node_handle_.param<std::string>("/indooruav_controller/simulate/services/land",
@@ -122,6 +157,10 @@ void ControllerSimulate::CreateSubscribersPublishersAndTimers() {
         mavros_state_topic_, 10, &ControllerSimulate::StateCallback, this);
     local_pose_sub_ = node_handle_.subscribe(
         local_pose_topic_, 10, &ControllerSimulate::LocalPoseCallback, this);
+    if (!waypoint_odometry_topic_.empty()) {
+        waypoint_odometry_sub_ = node_handle_.subscribe(
+            waypoint_odometry_topic_, 1, &ControllerSimulate::WaypointOdometryCallback, this);
+    }
     cmd_vel_sub_ = node_handle_.subscribe<geometry_msgs::Twist>(
         cmd_vel_sub_topic_, 1, &ControllerSimulate::OnCmdVel, this);
 
@@ -141,6 +180,11 @@ void ControllerSimulate::CreateSubscribersPublishersAndTimers() {
 void ControllerSimulate::StateCallback(const mavros_msgs::State::ConstPtr& msg) {
     std::lock_guard<std::mutex> lock(mutex_);
     current_state_ = *msg;
+    if (!waypoint_odometry_topic_.empty() && flight_state_ == FlightState::FLYING &&
+        (!msg->connected || !msg->armed || msg->mode != "OFFBOARD")) {
+        ROS_INFO_STREAM("[ControllerSimulate] Released waypoint control, PX4 mode: " << msg->mode);
+        ResetWaypointFlight();
+    }
 }
 
 void ControllerSimulate::LocalPoseCallback(const geometry_msgs::PoseStamped::ConstPtr& msg) {
@@ -149,23 +193,89 @@ void ControllerSimulate::LocalPoseCallback(const geometry_msgs::PoseStamped::Con
     has_local_pose_     = true;
 }
 
+void ControllerSimulate::WaypointOdometryCallback(const nav_msgs::Odometry::ConstPtr& msg) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    waypoint_odometry_ = msg;
+}
+
+// The caller holds mutex_ when reading or resetting shared flight data.
+bool ControllerSimulate::WaypointPoseIsFresh(const ros::Time& now) const {
+    return waypoint_odometry_ && waypoint_odometry_->header.frame_id == waypoint_odometry_frame_ &&
+           FreshStamp(waypoint_odometry_->header.stamp, now, kPoseTimeoutS) &&
+           FinitePosition(waypoint_odometry_->pose.pose.position) &&
+           std::isfinite(GetYaw(waypoint_odometry_->pose.pose.orientation));
+}
+
+bool ControllerSimulate::TakeoffStartIsReady(const ros::Time& now) const {
+    if (!WaypointPoseIsFresh(now)) return false;
+    if (relative_takeoff_) return true;
+    const auto& start = waypoint_odometry_->pose.pose.position;
+    return std::hypot(start.x - waypoint_start_x_, start.y - waypoint_start_y_) <= kWaypointStartRadiusM &&
+           std::abs(start.z) <= kWaypointGroundToleranceM;
+}
+
+bool ControllerSimulate::LocalPoseIsFresh(const ros::Time& now) const {
+    return has_local_pose_ && FreshStamp(current_local_pose_.header.stamp, now, kPoseTimeoutS) &&
+           FinitePosition(current_local_pose_.pose.position) &&
+           std::isfinite(GetYaw(current_local_pose_.pose.orientation));
+}
+
+void ControllerSimulate::ResetWaypointFlight() {
+    flight_state_ = FlightState::IDLE;
+    vel_forwarding_enabled_ = false;
+    latest_vel_ = geometry_msgs::Twist{};
+    prev_vel_zero_ = true;
+    hover_pose_set_ = false;
+    waypoint_takeoff_reached_ = false;
+}
+
 // =============================================================================
 // 服务回调
 // =============================================================================
 
 bool ControllerSimulate::TakeoffCallback(std_srvs::Empty::Request& /*req*/,
                                          std_srvs::Empty::Response& /*res*/) {
+    const bool waypoint_flight = !waypoint_odometry_topic_.empty();
+    std::string initial_mode;
+    double target_altitude = takeoff_altitude_;
+    double odometry_target_altitude = takeoff_altitude_;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (flight_state_ == FlightState::TAKING_OFF ||
             flight_state_ == FlightState::FLYING) {
             ROS_WARN("[ControllerSimulate] Takeoff ignored: already taking off or flying.");
-            return true;
+            return !waypoint_flight;
+        }
+        if (waypoint_flight) {
+            const auto now = ros::Time::now();
+            if (!current_state_.connected || current_state_.armed || current_state_.mode.empty() ||
+                current_state_.mode == "OFFBOARD" || !LocalPoseIsFresh(now) || !TakeoffStartIsReady(now)) {
+                ROS_WARN("[ControllerSimulate] Takeoff requires disarmed PX4, fresh poses and a valid ground start.");
+                return false;
+            }
+            initial_mode = current_state_.mode;
+            const double local_z = current_local_pose_.pose.position.z;
+            const double odometry_z = waypoint_odometry_->pose.pose.position.z;
+            if (relative_takeoff_) {
+                target_altitude += local_z;
+                odometry_target_altitude += odometry_z;
+            } else {
+                target_altitude += local_z - odometry_z;
+            }
         }
         flight_state_ = FlightState::TAKING_OFF;
     }
 
     vel_send_timer_.stop();
+    const auto abort_takeoff = [this]() {
+        ROS_WARN("[ControllerSimulate] Takeoff interrupted. Check PX4 mode and poses in QGC.");
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ResetWaypointFlight();
+        }
+        vel_send_timer_.start();
+        return false;
+    };
 
     // 等待 EKF 输出有效位置（Gazebo 真值 bridge 也需要几秒收敛）
     ros::Time wait_start = ros::Time::now();
@@ -195,7 +305,17 @@ bool ControllerSimulate::TakeoffCallback(std_srvs::Empty::Request& /*req*/,
     ROS_INFO("[ControllerSimulate] Sending %d warmup setpoints (IGNORE_YAW)...",
              warmup_setpoint_count_);
     for (int i = 0; ros::ok() && i < warmup_setpoint_count_; ++i) {
-        auto target        = MakePositionTarget(x0, y0, takeoff_altitude_);
+        if (waypoint_flight) {
+            bool ready;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                const auto now = ros::Time::now();
+                ready = current_state_.connected && !current_state_.armed && current_state_.mode == initial_mode &&
+                        LocalPoseIsFresh(now) && TakeoffStartIsReady(now);
+            }
+            if (!ready) return abort_takeoff();
+        }
+        auto target        = MakePositionTarget(x0, y0, target_altitude);
         target.header.stamp = ros::Time::now();
         setpoint_raw_pub_.publish(target);
         rate.sleep();
@@ -206,18 +326,31 @@ bool ControllerSimulate::TakeoffCallback(std_srvs::Empty::Request& /*req*/,
     ros::Time last_mode_request;
     ros::Time last_arm_request;
     const ros::Time start_time = ros::Time::now();
+    bool observed_offboard = false;
 
     while (ros::ok()) {
         mavros_msgs::State state;
+        bool poses_fresh = true;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             state = current_state_;
+            if (waypoint_flight) {
+                const auto now = ros::Time::now();
+                poses_fresh = LocalPoseIsFresh(now) &&
+                              (state.armed ? WaypointPoseIsFresh(now) : TakeoffStartIsReady(now));
+            }
         }
+        if (waypoint_flight && (!state.connected || !poses_fresh ||
+            (state.mode != "OFFBOARD" && (observed_offboard || state.armed || state.mode != initial_mode)))) {
+            return abort_takeoff();
+        }
+        observed_offboard = observed_offboard || state.mode == "OFFBOARD";
 
         if (state.mode == "OFFBOARD" && state.armed) break;
 
         if ((ros::Time::now() - start_time).toSec() > takeoff_timeout_sec_) {
             ROS_ERROR("[ControllerSimulate] Takeoff timed out.");
+            if (waypoint_flight) return abort_takeoff();
             std::lock_guard<std::mutex> lock(mutex_);
             flight_state_ = FlightState::IDLE;
             vel_send_timer_.start();
@@ -230,7 +363,7 @@ bool ControllerSimulate::TakeoffCallback(std_srvs::Empty::Request& /*req*/,
             if (SendModeRequest("OFFBOARD"))
                 ROS_INFO("[ControllerSimulate] OFFBOARD mode request sent.");
             last_mode_request = ros::Time::now();
-        } else if (!state.armed &&
+        } else if (!state.armed && (!waypoint_flight || state.mode == "OFFBOARD") &&
                    (last_arm_request.isZero() ||
                     (ros::Time::now() - last_arm_request).toSec() >= request_retry_sec_)) {
             if (SendArmingRequest(true))
@@ -238,7 +371,7 @@ bool ControllerSimulate::TakeoffCallback(std_srvs::Empty::Request& /*req*/,
             last_arm_request = ros::Time::now();
         }
 
-        auto target         = MakePositionTarget(x0, y0, takeoff_altitude_);
+        auto target         = MakePositionTarget(x0, y0, target_altitude);
         target.header.stamp = ros::Time::now();
         setpoint_raw_pub_.publish(target);
         rate.sleep();
@@ -246,61 +379,103 @@ bool ControllerSimulate::TakeoffCallback(std_srvs::Empty::Request& /*req*/,
 
     // 3. 爬升至目标高度
     ROS_INFO("[ControllerSimulate] OFFBOARD+armed, climbing...");
-    const ros::Time climb_start    = ros::Time::now();
-    const double    climb_duration = takeoff_altitude_ / 0.5;
+    const ros::Time climb_start = ros::Time::now();
+    const double climb_duration = waypoint_flight ? takeoff_timeout_sec_ : takeoff_altitude_ / 0.5;
+    bool reached_takeoff_altitude = !waypoint_flight;
 
     while (ros::ok() &&
            (ros::Time::now() - climb_start).toSec() < climb_duration) {
-        auto target         = MakePositionTarget(x0, y0, takeoff_altitude_);
+        if (waypoint_flight) {
+            bool ready;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                const auto now = ros::Time::now();
+                ready = current_state_.connected && current_state_.armed && current_state_.mode == "OFFBOARD" &&
+                        LocalPoseIsFresh(now);
+                if (ready && WaypointPoseIsFresh(now)) {
+                    const double local_z = current_local_pose_.pose.position.z;
+                    const double map_z = waypoint_odometry_->pose.pose.position.z;
+                    reached_takeoff_altitude = std::abs(local_z - target_altitude) <= kWaypointTakeoffToleranceM &&
+                                               std::abs(map_z - odometry_target_altitude) <= kWaypointTakeoffToleranceM;
+                    if (reached_takeoff_altitude) {
+                        ROS_INFO("[ControllerSimulate] Takeoff measured height, map %.2f m, PX4 local %.2f m.",
+                                 map_z, local_z);
+                    }
+                }
+            }
+            if (!ready) return abort_takeoff();
+            if (reached_takeoff_altitude) break;
+        }
+        auto target         = MakePositionTarget(x0, y0, target_altitude);
         target.header.stamp = ros::Time::now();
         setpoint_raw_pub_.publish(target);
         rate.sleep();
     }
 
     // 4. 设置悬停锚点，启动定时器
+    geometry_msgs::Point hover;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (waypoint_flight && (!ros::ok() || !current_state_.connected || !current_state_.armed ||
+                                current_state_.mode != "OFFBOARD" || !LocalPoseIsFresh(ros::Time::now()))) {
+            ResetWaypointFlight();
+            vel_send_timer_.start();
+            ROS_WARN("[ControllerSimulate] Takeoff interrupted before hover.");
+            return false;
+        }
         latest_vel_             = geometry_msgs::Twist{};
-        vel_forwarding_enabled_ = true;
+        vel_forwarding_enabled_ = reached_takeoff_altitude;
+        waypoint_takeoff_reached_ = reached_takeoff_altitude;
         prev_vel_zero_          = true;
         flight_state_           = FlightState::FLYING;
+        last_velocity_stamp_    = ros::Time::now();
 
         if (has_local_pose_) {
             hover_position_ = current_local_pose_.pose.position;
             // 强制使用目标高度（刚完成爬升，高度最准确）
-            hover_position_.z = takeoff_altitude_;
+            if (reached_takeoff_altitude) hover_position_.z = target_altitude;
         } else {
             hover_position_.x = x0;
             hover_position_.y = y0;
-            hover_position_.z = takeoff_altitude_;
+            hover_position_.z = target_altitude;
         }
         hover_pose_set_ = true;
+        hover = hover_position_;
     }
     vel_send_timer_.start();
 
+    if (!reached_takeoff_altitude) {
+        ROS_WARN("[ControllerSimulate] Takeoff altitude not confirmed. Holding current position for QGC.");
+        return false;
+    }
     ROS_INFO("[ControllerSimulate] Takeoff complete, hovering at (%.2f, %.2f, %.2f).",
-             hover_position_.x, hover_position_.y, hover_position_.z);
+             hover.x, hover.y, hover.z);
     return true;
 }
 
 bool ControllerSimulate::LandCallback(std_srvs::Empty::Request& /*req*/,
                                       std_srvs::Empty::Response& /*res*/) {
+    const bool waypoint_flight = !waypoint_odometry_topic_.empty();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (flight_state_ != FlightState::FLYING) {
             ROS_WARN("[ControllerSimulate] Land ignored: not flying.");
             return true;
         }
-        flight_state_           = FlightState::LANDING;
-        vel_forwarding_enabled_ = false;
-        latest_vel_             = geometry_msgs::Twist{};
+        // For waypoint flight, keep the hover stream until PX4 confirms the mode change.
+        if (!waypoint_flight) {
+            flight_state_           = FlightState::LANDING;
+            vel_forwarding_enabled_ = false;
+            latest_vel_             = geometry_msgs::Twist{};
+        }
     }
 
-    if (SendModeRequest("AUTO.LAND"))
+    const bool mode_sent = SendModeRequest("AUTO.LAND");
+    if (mode_sent)
         ROS_INFO("[ControllerSimulate] AUTO.LAND mode request sent.");
     else
         ROS_WARN("[ControllerSimulate] AUTO.LAND mode request failed.");
-    return true;
+    return mode_sent || !waypoint_flight;
 }
 
 bool ControllerSimulate::HoverCallback(std_srvs::Empty::Request& /*req*/,
@@ -315,7 +490,7 @@ bool ControllerSimulate::HoverCallback(std_srvs::Empty::Request& /*req*/,
         latest_vel_             = geometry_msgs::Twist{};
         prev_vel_zero_          = true;
 
-        if (has_local_pose_) {
+        if (has_local_pose_ && (waypoint_odometry_topic_.empty() || LocalPoseIsFresh(ros::Time::now()))) {
             hover_position_ = current_local_pose_.pose.position;
             hover_pose_set_ = true;
             ROS_INFO("[ControllerSimulate] Hover: anchoring at (%.2f, %.2f, %.2f).",
@@ -332,6 +507,12 @@ bool ControllerSimulate::HoverCallback(std_srvs::Empty::Request& /*req*/,
 void ControllerSimulate::OnCmdVel(const geometry_msgs::Twist::ConstPtr& msg) {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    const auto now = ros::Time::now();
+    if (!waypoint_odometry_topic_.empty() &&
+        (!waypoint_takeoff_reached_ || !FiniteVelocity(*msg) ||
+         !WaypointPoseIsFresh(now) || !LocalPoseIsFresh(now))) {
+        return;
+    }
     const bool incoming_zero = IsZeroVelocity(*msg);
 
     // 悬停关门后，非零速度到达时自动重新开门
@@ -352,6 +533,7 @@ void ControllerSimulate::OnCmdVel(const geometry_msgs::Twist::ConstPtr& msg) {
     // 直接存储原始机体 FLU 坐标系速度（+x 前, +y 左, +z 上, angular.z CCW）
     // 坐标系旋转在 OnVelSendTimer 中通过当前 yaw 完成，此处不做手动变换
     latest_vel_ = *msg;
+    last_velocity_stamp_ = now;
     prev_vel_zero_ = incoming_zero;
 }
 
@@ -363,12 +545,29 @@ void ControllerSimulate::OnVelSendTimer(const ros::TimerEvent& /*event*/) {
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!waypoint_odometry_topic_.empty()) {
+            if (flight_state_ != FlightState::FLYING) return;
+            const auto now = ros::Time::now();
+            if (!LocalPoseIsFresh(now)) {
+                hover_pose_set_ = false;
+                latest_vel_ = geometry_msgs::Twist{};
+                prev_vel_zero_ = true;
+            } else if (!WaypointPoseIsFresh(now) ||
+                       !FreshStamp(last_velocity_stamp_, now, kVelocityTimeoutS)) {
+                if (!prev_vel_zero_ || !hover_pose_set_) {
+                    hover_position_ = current_local_pose_.pose.position;
+                    hover_pose_set_ = true;
+                }
+                latest_vel_ = geometry_msgs::Twist{};
+                prev_vel_zero_ = true;
+            }
+        }
         vel          = latest_vel_;
         hover        = hover_position_;
         use_position = (flight_state_ == FlightState::FLYING)
                        && hover_pose_set_
                        && IsZeroVelocity(vel);
-        if (has_local_pose_) {
+        if (!IsZeroVelocity(vel) && has_local_pose_) {
             current_yaw = GetYaw(current_local_pose_.pose.orientation);
         }
     }
