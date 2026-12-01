@@ -4,6 +4,7 @@
  */
 #include "indooruav_controller/controller_hardware.hpp"
 #include "indooruav_controller/file_list_paging.hpp"
+#include <indooruav_msgs/RecordWaypointTransition.h>
 
 #include <algorithm>
 #include <cmath>
@@ -195,6 +196,9 @@ void ControllerHardware::LoadParameters() {
     node_handle_.param<std::string>("/indooruav_controller/services/waypoint_record_pitch",
                                     waypoint_record_pitch_service_name_,
                                     std::string("indooruav_controller/waypoint_recorder/record_pitch"));
+    node_handle_.param<std::string>("/indooruav_controller/services/waypoint_record_transition",
+                                    waypoint_record_transition_service_name_,
+                                    "indooruav_controller/waypoint_recorder/record_transition");
     node_handle_.param<std::string>("/indooruav_controller/services/waypoint_save",
                                     waypoint_save_service_name_,
                                     kDefaultWaypointSaveService);
@@ -378,6 +382,8 @@ void ControllerHardware::CreateServiceClients() {
         node_handle_.serviceClient<std_srvs::Trigger>(waypoint_record_service_name_);
     waypoint_record_pitch_client_ = node_handle_.serviceClient<indooruav_msgs::RecordWaypointPitch>(
         waypoint_record_pitch_service_name_);
+    waypoint_record_transition_client_ = node_handle_.serviceClient<indooruav_msgs::RecordWaypointTransition>(
+        waypoint_record_transition_service_name_);
     waypoint_save_client_ =
         node_handle_.serviceClient<std_srvs::Trigger>(waypoint_save_service_name_);
     waypoint_clear_client_ =
@@ -520,6 +526,14 @@ void ControllerHardware::OnRecvFromMsdk(const uint8_t* data, uint16_t len) {
                 service.request.pitch = pitch;
                 recorded = waypoint_record_pitch_client_.call(service) && service.response.success;
             }
+        } else if (frame.len == 1 || frame.len == 5) {
+            indooruav_msgs::RecordWaypointTransition service;
+            service.request.transition = frame.payload[0];
+            service.request.has_pitch = frame.len == 5;
+            if (service.request.has_pitch) {
+                std::memcpy(&service.request.pitch, frame.payload + 1, sizeof(service.request.pitch));
+            }
+            recorded = waypoint_record_transition_client_.call(service) && service.response.success;
         } else if (frame.len == 0) {
             std_srvs::Trigger service;
             recorded = waypoint_record_client_.call(service) && service.response.success;
@@ -600,8 +614,9 @@ void ControllerHardware::OnRecvFromMsdk(const uint8_t* data, uint16_t len) {
     }
 
     // ── 模式指令（建图/采点/设置 0x60 段）──────────────────────────
-    if (frame.cmd >= drone_comm::CMD_MAPPING_SET_NAME &&
-        frame.cmd <= drone_comm::CMD_SETTINGS_RESTART_HTTP) {
+    if ((frame.cmd >= drone_comm::CMD_MAPPING_SET_NAME &&
+         frame.cmd <= drone_comm::CMD_SETTINGS_RESTART_HTTP) ||
+        frame.cmd == drone_comm::CMD_AVOIDANCE_MODES) {
         // ★ 文件列表分页：0x64/0x6E 若带 2 字节载荷，则 payload = [offset:u16 LE]。
         //   不带载荷 = 老版本遥控器 → 仍按旧格式回（截断 240 B 的单帧）。
         const bool list_request = (frame.cmd == drone_comm::CMD_LIST_MAPS ||
@@ -691,6 +706,10 @@ void ControllerHardware::OnRecvFromMsdk(const uint8_t* data, uint16_t len) {
             case drone_comm::CMD_SETTINGS_RESTART_HTTP:
                 srv.request.command = "settings_restart_http";
                 break;
+            case drone_comm::CMD_AVOIDANCE_MODES:
+                srv.request.command = "avoidance_modes";
+                srv.request.payload.assign(reinterpret_cast<const char*>(frame.payload), frame.len);
+                break;
         }
 
         const bool ok = mode_command_client_.call(srv);
@@ -714,7 +733,8 @@ void ControllerHardware::OnRecvFromMsdk(const uint8_t* data, uint16_t len) {
         if (srv.request.command == "list_maps" ||
             srv.request.command == "list_waypoints") {
             SendFileListResponse(frame.cmd, srv.response.message, page_offset, paginated);
-        } else if (srv.request.command == "settings_get") {
+        } else if (srv.request.command == "settings_get" ||
+                   srv.request.command == "avoidance_modes") {
             const std::string& resp_msg = srv.response.message;
             uint8_t resp_len = static_cast<uint8_t>(std::min<size_t>(resp_msg.size(), 240));
             uint8_t resp_buf[4 + 240];

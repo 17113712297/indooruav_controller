@@ -96,6 +96,8 @@ constexpr uint8_t CMD_RETURN = 0x77;
 constexpr uint8_t CMD_WP_ARRIVED = 0x79;
 constexpr uint8_t CMD_CRUISE_PITCH_POLICY = 0x78;
 constexpr uint8_t CMD_WP_ACTION_DONE = 0x7A;
+// 0x7B 读取三阶段避障模式（空载荷）或写入三位模式码，复用设置回包 0x92。
+constexpr uint8_t CMD_AVOIDANCE_MODES = 0x7B;
 constexpr uint8_t WP_ARRIVED_PAYLOAD_LEN = 4;
 
 // ★ 任务状态上报 (0x93) —— ROS→RC
@@ -478,6 +480,7 @@ private:
 
     std::string waypoint_record_service_name_;
     std::string waypoint_record_pitch_service_name_;
+    std::string waypoint_record_transition_service_name_;
     std::string waypoint_save_service_name_;
     std::string waypoint_clear_service_name_;
 
@@ -529,6 +532,7 @@ private:
     ros::ServiceClient hover_complete_client_;
     ros::ServiceClient waypoint_record_client_;
     ros::ServiceClient waypoint_record_pitch_client_;
+    ros::ServiceClient waypoint_record_transition_client_;
     ros::ServiceClient waypoint_save_client_;
     ros::ServiceClient waypoint_clear_client_;
     ros::ServiceClient check_passed_client_;
