@@ -479,6 +479,12 @@ void ControllerHardware::OnRecvFromMsdk(const uint8_t* data, uint16_t len) {
         return;
     }
 
+    if (frame.cmd == drone_comm::CMD_CRUISE_PITCH_POLICY && frame.len != 5) {
+        ROS_WARN("[ControllerHardware] RX pitch policy: unexpected len=%u (expect 5), dropped",
+                 static_cast<unsigned>(frame.len));
+        return;
+    }
+
     if (frame.cmd == drone_comm::CMD_CRUISE_PITCH_POLICY && frame.len == 5) {
         float pitch = 0.0f;
         std::memcpy(&pitch, frame.payload + 1, sizeof(pitch));
@@ -489,6 +495,11 @@ void ControllerHardware::OnRecvFromMsdk(const uint8_t* data, uint16_t len) {
                                   frame.payload[0] == 1);
             node_handle_.setParam("/indooruav_waypoint/waypoint_tracker/global_pitch_deg",
                                   static_cast<double>(pitch));
+            ROS_INFO("[ControllerHardware] RX pitch policy: override=%u pitch=%.2f",
+                     static_cast<unsigned>(frame.payload[0]), pitch);
+        } else {
+            ROS_WARN("[ControllerHardware] RX pitch policy invalid: override=%u pitch=%.2f, ignored",
+                     static_cast<unsigned>(frame.payload[0]), pitch);
         }
         uint8_t ack[6] = {drone_comm::FRAME_HEADER, drone_comm::CMD_ACK, 2,
                           drone_comm::CMD_CRUISE_PITCH_POLICY,
@@ -506,6 +517,9 @@ void ControllerHardware::OnRecvFromMsdk(const uint8_t* data, uint16_t len) {
 
     if (frame.cmd == drone_comm::CMD_ACK_LAND_COMPLETE) {
         SetVelForwardingEnabled(false);
+        // 本次任务结束：清除遥控器 0x78 下发的全局云台配置，避免残留到下一次任务
+        node_handle_.setParam("/indooruav_waypoint/waypoint_tracker/global_pitch_override", false);
+        node_handle_.setParam("/indooruav_waypoint/waypoint_tracker/global_pitch_deg", -45.0);
         NotifyLandComplete();
         return;
     }
