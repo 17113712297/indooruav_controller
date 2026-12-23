@@ -630,7 +630,8 @@ void ControllerHardware::OnRecvFromMsdk(const uint8_t* data, uint16_t len) {
     // ── 模式指令（建图/采点/设置 0x60 段）──────────────────────────
     if ((frame.cmd >= drone_comm::CMD_MAPPING_SET_NAME &&
          frame.cmd <= drone_comm::CMD_SETTINGS_RESTART_HTTP) ||
-        frame.cmd == drone_comm::CMD_AVOIDANCE_MODES) {
+        frame.cmd == drone_comm::CMD_AVOIDANCE_MODES ||
+        frame.cmd == drone_comm::CMD_CRUISE_SPEED_CONFIG) {
         // ★ 文件列表分页：0x64/0x6E 若带 2 字节载荷，则 payload = [offset:u16 LE]。
         //   不带载荷 = 老版本遥控器 → 仍按旧格式回（截断 240 B 的单帧）。
         const bool list_request = (frame.cmd == drone_comm::CMD_LIST_MAPS ||
@@ -720,6 +721,10 @@ void ControllerHardware::OnRecvFromMsdk(const uint8_t* data, uint16_t len) {
             case drone_comm::CMD_SETTINGS_RESTART_HTTP:
                 srv.request.command = "settings_restart_http";
                 break;
+            case drone_comm::CMD_CRUISE_SPEED_CONFIG:
+                srv.request.command = "cruise_speed_config";
+                srv.request.payload.assign(reinterpret_cast<const char*>(frame.payload), frame.len);
+                break;
             case drone_comm::CMD_AVOIDANCE_MODES:
                 srv.request.command = "avoidance_modes";
                 srv.request.payload.assign(reinterpret_cast<const char*>(frame.payload), frame.len);
@@ -748,7 +753,8 @@ void ControllerHardware::OnRecvFromMsdk(const uint8_t* data, uint16_t len) {
             srv.request.command == "list_waypoints") {
             SendFileListResponse(frame.cmd, srv.response.message, page_offset, paginated);
         } else if (srv.request.command == "settings_get" ||
-                   srv.request.command == "avoidance_modes") {
+                   srv.request.command == "avoidance_modes" ||
+                   srv.request.command == "cruise_speed_config") {
             const std::string& resp_msg = srv.response.message;
             uint8_t resp_len = static_cast<uint8_t>(std::min<size_t>(resp_msg.size(), 240));
             uint8_t resp_buf[4 + 240];

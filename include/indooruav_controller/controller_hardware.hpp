@@ -98,6 +98,7 @@ constexpr uint8_t CMD_CRUISE_PITCH_POLICY = 0x78;
 constexpr uint8_t CMD_WP_ACTION_DONE = 0x7A;
 // 0x7B 读取三阶段避障模式（空载荷）或写入三位模式码，复用设置回包 0x92。
 constexpr uint8_t CMD_AVOIDANCE_MODES = 0x7B;
+constexpr uint8_t CMD_CRUISE_SPEED_CONFIG = 0x7C;  // persistent inspection configuration only
 constexpr uint8_t WP_ARRIVED_PAYLOAD_LEN = 4;
 
 // ★ 任务状态上报 (0x93) —— ROS→RC
