@@ -14,6 +14,7 @@
 #include <ros/ros.h>
 #include <std_msgs/String.h>
 #include <std_msgs/UInt32.h>
+#include <std_msgs/UInt64MultiArray.h>
 #include <std_srvs/Empty.h>
 #include <std_srvs/Trigger.h>
 
@@ -110,6 +111,7 @@ constexpr uint8_t MISSION_STATE_PAYLOAD_LEN = 4;
 // ★ 响应指令 (0x90-0x9F)
 constexpr uint8_t CMD_FILE_LIST_RESPONSE   = 0x90; // ROS→Android: 地图文件列表响应（旧格式，无分页）
 constexpr uint8_t CMD_FILE_LIST_RESPONSE_WP = 0x91; // ROS→Android: 航线文件列表响应（旧格式，无分页）
+constexpr uint8_t CMD_OBSTACLE_NOTICE = 0x96; // ROS -> Android telemetry only; no command handler
 constexpr uint8_t CMD_SETTINGS_RESPONSE     = 0x92; // ROS→Android: 设置参数响应
 
 // ★ 文件列表分页响应 (0x94/0x95) —— 新增，见 file_list_paging.hpp
@@ -382,6 +384,7 @@ private:
     void NotifyCheckFailed();
 
     // ★ 任务控制：状态机状态 → 0x93 帧回传遥控器
+    void OnObstacleNotice(const ros::MessageEvent<std_msgs::UInt64MultiArray const>& event);
     void OnMissionStateMsg(const std_msgs::String::ConstPtr& message);
     void OnTrackerStatusMsg(const std_msgs::String::ConstPtr& message);
     /** 航点到位：转成 0x79 主动告知遥控器，由遥控器抓图 */
@@ -549,6 +552,7 @@ private:
     ros::ServiceClient mission_return_client_;
 
     ros::Subscriber mission_state_subscriber_;
+    ros::Subscriber obstacle_notice_subscriber_;
     ros::Subscriber tracker_status_subscriber_;
     ros::Subscriber stop_arrived_subscriber_;
     ros::Subscriber stop_action_subscriber_;

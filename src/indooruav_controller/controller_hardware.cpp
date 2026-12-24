@@ -422,6 +422,8 @@ void ControllerHardware::CreateSubscribersAndTimers() {
         this);
 
     // ★ 任务状态：订阅状态机与追踪器，打包成 0x93 周期回传遥控器
+    obstacle_notice_subscriber_ = node_handle_.subscribe("/indooruav/inspection/obstacle_notice", 1,
+                                                         &ControllerHardware::OnObstacleNotice, this);
     mission_state_subscriber_ = node_handle_.subscribe<std_msgs::String>(
         mission_state_topic_, 1, &ControllerHardware::OnMissionStateMsg, this);
     tracker_status_subscriber_ = node_handle_.subscribe<std_msgs::String>(
@@ -902,6 +904,23 @@ bool ControllerHardware::HandleMissionCommand(uint8_t cmd) {
 }
 
 // 状态机状态字符串 → 状态码（与 indooruav_core State 枚举顺序一致）
+// One-way inspection telemetry: no ACK, service call or aircraft operation.
+void ControllerHardware::OnObstacleNotice(const ros::MessageEvent<std_msgs::UInt64MultiArray const>& event) {
+    if (event.getPublisherName()!="/waypoint_tracker_node") return;
+    const auto report=event.getMessage();
+    if (!report || report->data.size()!=6) return;
+    const auto &v=report->data;
+    const auto now=ros::WallTime::now().toNSec()/1000000;
+    if(v[0]!=1 || !v[1] || !v[2] || !v[3] || v[4]>4 || v[5]>now || now-v[5]>2000) return;
+    const auto text=std::string("1|")+std::to_string(v[1])+"|"+std::to_string(v[2])+"|"+
+                    std::to_string(v[3])+"|"+std::to_string(v[4]);
+    if(text.size()>90) return;
+    uint8_t buf[94]{};
+    const auto len=drone_comm::encode_payload(drone_comm::CMD_OBSTACLE_NOTICE,text.data(),
+                                              static_cast<uint8_t>(text.size()),buf,sizeof(buf));
+    if(len) SendFrame(buf,len);
+}
+
 void ControllerHardware::OnMissionStateMsg(const std_msgs::String::ConstPtr& message) {
     static const struct {
         const char* name;
