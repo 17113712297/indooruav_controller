@@ -111,6 +111,7 @@ constexpr uint8_t MISSION_STATE_PAYLOAD_LEN = 4;
 // ★ 响应指令 (0x90-0x9F)
 constexpr uint8_t CMD_FILE_LIST_RESPONSE   = 0x90; // ROS→Android: 地图文件列表响应（旧格式，无分页）
 constexpr uint8_t CMD_FILE_LIST_RESPONSE_WP = 0x91; // ROS→Android: 航线文件列表响应（旧格式，无分页）
+constexpr uint8_t CMD_RETURN_BUDGET = 0x97; // ROS -> APP only, advisory telemetry
 constexpr uint8_t CMD_OBSTACLE_NOTICE = 0x96; // ROS -> Android telemetry only; no command handler
 constexpr uint8_t CMD_SETTINGS_RESPONSE     = 0x92; // ROS→Android: 设置参数响应
 
@@ -266,6 +267,26 @@ inline uint8_t encode_payload(uint8_t cmd,
     return static_cast<uint8_t>(4 + data_len);
 }
 
+// Passive telemetry only. Pure envelope transformation for offline tests.
+// The final wall timestamp is validated on the same host and never forwarded
+// (APP uses its own monotonic receipt lease). No service/SDK operation here.
+inline uint8_t encode_return_budget_notice(const std::string& text,
+                                            uint64_t now, uint8_t* buf, uint8_t buf_len) {
+    if (text.size()>145 || text.find("1|")!=0 ||
+        text.find_first_not_of("0123456789abcdefABCDEF|-")!=std::string::npos) return 0;
+    const auto separator=text.rfind('|');
+    if (separator==std::string::npos || separator>120) return 0;
+    const auto wall=text.substr(separator+1);
+    if (wall.empty() || wall.size()>19 || wall.find_first_not_of("0123456789")!=std::string::npos) return 0;
+    uint64_t stamp=0;
+    for (const char c:wall) stamp=stamp*10+static_cast<unsigned>(c-'0');
+    if (!stamp || stamp>now || now-stamp>2000) return 0;
+    unsigned separators=0;
+    for (const char c:text) if (c=='|') ++separators;
+    if (separators!=9) return 0;
+    return encode_payload(CMD_RETURN_BUDGET,text.data(),static_cast<uint8_t>(separator),buf,buf_len);
+}
+
 inline uint8_t encode_vel(const VelPayload& vel, uint8_t* buf, uint8_t buf_len) {
     return encode_payload(CMD_VEL, &vel, sizeof(VelPayload), buf, buf_len);
 }
@@ -385,6 +406,7 @@ private:
 
     // ★ 任务控制：状态机状态 → 0x93 帧回传遥控器
     void OnObstacleNotice(const ros::MessageEvent<std_msgs::UInt64MultiArray const>& event);
+    void OnReturnBudget(const ros::MessageEvent<std_msgs::String const>& event);
     void OnMissionStateMsg(const std_msgs::String::ConstPtr& message);
     void OnTrackerStatusMsg(const std_msgs::String::ConstPtr& message);
     /** 航点到位：转成 0x79 主动告知遥控器，由遥控器抓图 */
@@ -553,6 +575,7 @@ private:
 
     ros::Subscriber mission_state_subscriber_;
     ros::Subscriber obstacle_notice_subscriber_;
+    ros::Subscriber return_budget_subscriber_;
     ros::Subscriber tracker_status_subscriber_;
     ros::Subscriber stop_arrived_subscriber_;
     ros::Subscriber stop_action_subscriber_;

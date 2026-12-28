@@ -424,6 +424,7 @@ void ControllerHardware::CreateSubscribersAndTimers() {
     // ★ 任务状态：订阅状态机与追踪器，打包成 0x93 周期回传遥控器
     obstacle_notice_subscriber_ = node_handle_.subscribe("/indooruav/inspection/obstacle_notice", 1,
                                                          &ControllerHardware::OnObstacleNotice, this);
+    return_budget_subscriber_ = node_handle_.subscribe("/indooruav/inspection/return_budget",1,&ControllerHardware::OnReturnBudget,this);
     mission_state_subscriber_ = node_handle_.subscribe<std_msgs::String>(
         mission_state_topic_, 1, &ControllerHardware::OnMissionStateMsg, this);
     tracker_status_subscriber_ = node_handle_.subscribe<std_msgs::String>(
@@ -919,6 +920,17 @@ void ControllerHardware::OnObstacleNotice(const ros::MessageEvent<std_msgs::UInt
     const auto len=drone_comm::encode_payload(drone_comm::CMD_OBSTACLE_NOTICE,text.data(),
                                               static_cast<uint8_t>(text.size()),buf,sizeof(buf));
     if(len) SendFrame(buf,len);
+}
+
+// One-way, display-only. The original motion and ACK handlers are unchanged.
+void ControllerHardware::OnReturnBudget(const ros::MessageEvent<std_msgs::String const>& event) {
+    if (event.getPublisherName()!="/waypoint_tracker_node") return;
+    const auto report=event.getMessage();
+    if (!report) return;
+    uint8_t buf[124]{};
+    const auto len=drone_comm::encode_return_budget_notice(report->data,
+        ros::WallTime::now().toNSec()/1000000,buf,sizeof(buf));
+    if (len) SendFrame(buf,len);
 }
 
 void ControllerHardware::OnMissionStateMsg(const std_msgs::String::ConstPtr& message) {
