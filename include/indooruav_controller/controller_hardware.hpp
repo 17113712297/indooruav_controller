@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <future>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -597,6 +598,8 @@ private:
     bool                   vel_updated_ = false;
     bool                   vel_forwarding_enabled_ = false;
 
+    std::mutex generation_mutex_;
+    std::future<void> generation_;
     std::mutex tx_mutex_;
     std::atomic<uint32_t> ack_count_{0};
 };

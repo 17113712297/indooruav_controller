@@ -127,6 +127,7 @@ ControllerHardware::ControllerHardware(ros::NodeHandle& node_handle)
 
 ControllerHardware::~ControllerHardware() {
     instance_ = nullptr;
+    if (generation_.valid()) generation_.wait();
 }
 
 void ControllerHardware::LoadParameters() {
@@ -678,11 +679,25 @@ void ControllerHardware::OnRecvFromMsdk(const uint8_t* data, uint16_t len) {
                 srv.request.command = "collect_start";
                 break;
             case drone_comm::CMD_COLLECT_GEN_2D:
-                srv.request.command = "collect_gen_2d";
-                break;
-            case drone_comm::CMD_COLLECT_GEN_PIXEL:
-                srv.request.command = "collect_gen_pixel";
-                break;
+            case drone_comm::CMD_COLLECT_GEN_PIXEL: {
+                // 等待生成结果时不要占用 DJI 接收回调。重复请求共用原任务的回执。
+                std::lock_guard<std::mutex> lock(generation_mutex_);
+                if (generation_.valid() &&
+                    generation_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                    ROS_WARN("[ControllerHardware] generation already in progress");
+                    return;
+                }
+                const uint8_t cmd = frame.cmd;
+                generation_ = std::async(std::launch::async, [this, cmd]() {
+                    const bool ok = SendModeCommand(cmd == drone_comm::CMD_COLLECT_GEN_2D
+                        ? "collect_gen_2d" : "collect_gen_pixel", "");
+                    uint8_t ack[] = {drone_comm::FRAME_HEADER, drone_comm::CMD_ACK, 2, cmd,
+                                     static_cast<uint8_t>(ok ? drone_comm::ACK_OK : drone_comm::ACK_FAIL), 0};
+                    ack[5] = ack[0] ^ ack[1] ^ ack[2] ^ ack[3] ^ ack[4];
+                    SendFrame(ack, sizeof(ack));
+                });
+                return;
+            }
             case drone_comm::CMD_COLLECT_STOP:
                 srv.request.command = "collect_stop";
                 break;
