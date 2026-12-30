@@ -425,6 +425,8 @@ void ControllerHardware::CreateSubscribersAndTimers() {
     // ★ 任务状态：订阅状态机与追踪器，打包成 0x93 周期回传遥控器
     obstacle_notice_subscriber_ = node_handle_.subscribe("/indooruav/inspection/obstacle_notice", 1,
                                                          &ControllerHardware::OnObstacleNotice, this);
+    return_preview_subscriber_ = node_handle_.subscribe("/indooruav/debug/rth_preview", 1,
+                                                       &ControllerHardware::OnReturnPreview, this);
     return_budget_subscriber_ = node_handle_.subscribe("/indooruav/inspection/return_budget",1,&ControllerHardware::OnReturnBudget,this);
     mission_state_subscriber_ = node_handle_.subscribe<std_msgs::String>(
         mission_state_topic_, 1, &ControllerHardware::OnMissionStateMsg, this);
@@ -941,6 +943,17 @@ void ControllerHardware::OnObstacleNotice(const ros::MessageEvent<std_msgs::UInt
     const auto len=drone_comm::encode_payload(drone_comm::CMD_OBSTACLE_NOTICE,text.data(),
                                               static_cast<uint8_t>(text.size()),buf,sizeof(buf));
     if(len) SendFrame(buf,len);
+}
+
+void ControllerHardware::OnReturnPreview(const std_msgs::UInt8::ConstPtr& message) {
+    uint8_t buf[5]{};
+    const auto len = drone_comm::encode_return_preview(message->data, buf, sizeof(buf));
+    if (!len) {
+        ROS_WARN("[ReturnPreview] expected 1..5, got %u", unsigned(message->data));
+        return;
+    }
+    const bool sent = SendFrame(buf, len);
+    ROS_INFO("[ReturnPreview] code=%u sent=%d", unsigned(message->data), sent);
 }
 
 // One-way, display-only. The original motion and ACK handlers are unchanged.

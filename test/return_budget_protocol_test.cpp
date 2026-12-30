@@ -9,6 +9,13 @@ int main(){
     constexpr uint64_t now=1001000;
     const std::string scope="01234567-89ab-cdef-0123-456789abcdef";
     uint8_t b[124]{};
+    assert(!encode_return_preview(0,b,sizeof(b)));
+    assert(!encode_return_preview(6,b,sizeof(b)));
+    for (uint8_t code=1;code<=5;++code) {
+        assert(encode_return_preview(code,b,sizeof(b))==5);
+        assert(b[0]==0xAA && b[1]==0x98 && b[2]==1 && b[3]==code);
+        assert(b[4]==(0xAA ^ 0x98 ^ 1 ^ code));
+    }
     auto emit=[&](const std::string& text) {
         const auto n=encode_return_budget_notice(text,now,b,sizeof(b));
         assert(n>4 && b[0]==0xAA && b[1]==0x97);
