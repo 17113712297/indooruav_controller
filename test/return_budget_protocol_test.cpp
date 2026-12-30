@@ -16,6 +16,17 @@ int main(){
         assert(b[0]==0xAA && b[1]==0x98 && b[2]==1 && b[3]==code);
         assert(b[4]==(0xAA ^ 0x98 ^ 1 ^ code));
     }
+    // A separate 0x98 preview carries the unmodified battery readings and route in mm.
+    assert(!encode_return_sample(0,0,0,0,b,sizeof(b)));
+    assert(!encode_return_sample(80,81,10000,5000,b,sizeof(b)));
+    assert(!encode_return_sample(80,40,10000,10001,b,sizeof(b)));
+    assert(!encode_return_sample(80,40,1000000001,0,b,sizeof(b)));
+    assert(encode_return_sample(80,40,17000,5000,b,sizeof(b))==15);
+    const uint8_t sample[]={0xaa,0x98,11,6,80,40,0x68,0x42,0,0,0x88,0x13,0,0};
+    assert(!std::memcmp(b,sample,sizeof(sample)));
+    uint8_t check=0;
+    for (auto v:sample) check^=v;
+    assert(b[14]==check);
     auto emit=[&](const std::string& text) {
         const auto n=encode_return_budget_notice(text,now,b,sizeof(b));
         assert(n>4 && b[0]==0xAA && b[1]==0x97);

@@ -425,6 +425,8 @@ void ControllerHardware::CreateSubscribersAndTimers() {
     // ★ 任务状态：订阅状态机与追踪器，打包成 0x93 周期回传遥控器
     obstacle_notice_subscriber_ = node_handle_.subscribe("/indooruav/inspection/obstacle_notice", 1,
                                                          &ControllerHardware::OnObstacleNotice, this);
+    return_sample_subscriber_ = node_handle_.subscribe("/indooruav/debug/rth_preview_data", 1,
+                                                      &ControllerHardware::OnReturnSample, this);
     return_preview_subscriber_ = node_handle_.subscribe("/indooruav/debug/rth_preview", 1,
                                                        &ControllerHardware::OnReturnPreview, this);
     return_budget_subscriber_ = node_handle_.subscribe("/indooruav/inspection/return_budget",1,&ControllerHardware::OnReturnBudget,this);
@@ -943,6 +945,20 @@ void ControllerHardware::OnObstacleNotice(const ros::MessageEvent<std_msgs::UInt
     const auto len=drone_comm::encode_payload(drone_comm::CMD_OBSTACLE_NOTICE,text.data(),
                                               static_cast<uint8_t>(text.size()),buf,sizeof(buf));
     if(len) SendFrame(buf,len);
+}
+
+void ControllerHardware::OnReturnSample(const std_msgs::UInt32MultiArray::ConstPtr& message) {
+    const auto& v = message->data;
+    uint8_t buf[15]{};
+    const auto len = v.size() == 4 ? drone_comm::encode_return_sample(
+        v[0], v[1], v[2], v[3], buf, sizeof(buf)) : 0;
+    if (!len) {
+        ROS_WARN("[ReturnPreview] invalid route sample");
+        return;
+    }
+    const bool sent = SendFrame(buf, len);
+    ROS_INFO("[ReturnPreview] start=%u current=%u total_mm=%u progress_mm=%u sent=%d",
+             v[0], v[1], v[2], v[3], sent);
 }
 
 void ControllerHardware::OnReturnPreview(const std_msgs::UInt8::ConstPtr& message) {

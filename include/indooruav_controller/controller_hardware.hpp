@@ -16,6 +16,7 @@
 #include <std_msgs/String.h>
 #include <std_msgs/UInt8.h>
 #include <std_msgs/UInt32.h>
+#include <std_msgs/UInt32MultiArray.h>
 #include <std_msgs/UInt64MultiArray.h>
 #include <std_srvs/Empty.h>
 #include <std_srvs/Trigger.h>
@@ -276,6 +277,18 @@ inline uint8_t encode_return_preview(uint8_t code, uint8_t* buf, uint8_t size) {
     return encode_payload(CMD_RETURN_PREVIEW, &code, 1, buf, size);
 }
 
+// 0x98 custom preview: 6, start %, current %, total mm and stop progress mm (u32 LE).
+inline uint8_t encode_return_sample(uint32_t start, uint32_t current, uint32_t total,
+                                    uint32_t progress, uint8_t* buf, uint8_t size) {
+    if (!start || start > 100 || current > start || total > 1000000000u || progress > total) return 0;
+    uint8_t payload[11] = {6, static_cast<uint8_t>(start), static_cast<uint8_t>(current)};
+    for (unsigned i = 0; i < 4; ++i) {
+        payload[3+i] = static_cast<uint8_t>(total >> (8*i));
+        payload[7+i] = static_cast<uint8_t>(progress >> (8*i));
+    }
+    return encode_payload(CMD_RETURN_PREVIEW, payload, sizeof(payload), buf, size);
+}
+
 // Passive telemetry only. Pure envelope transformation for offline tests.
 // The final wall timestamp is validated on the same host and never forwarded
 // (APP uses its own monotonic receipt lease). No service/SDK operation here.
@@ -415,6 +428,7 @@ private:
 
     // ★ 任务控制：状态机状态 → 0x93 帧回传遥控器
     void OnObstacleNotice(const ros::MessageEvent<std_msgs::UInt64MultiArray const>& event);
+    void OnReturnSample(const std_msgs::UInt32MultiArray::ConstPtr& message);
     void OnReturnPreview(const std_msgs::UInt8::ConstPtr& message);
     void OnReturnBudget(const ros::MessageEvent<std_msgs::String const>& event);
     void OnMissionStateMsg(const std_msgs::String::ConstPtr& message);
@@ -586,6 +600,7 @@ private:
     ros::Subscriber mission_state_subscriber_;
     ros::Subscriber obstacle_notice_subscriber_;
     ros::Subscriber return_preview_subscriber_;
+    ros::Subscriber return_sample_subscriber_;
     ros::Subscriber return_budget_subscriber_;
     ros::Subscriber tracker_status_subscriber_;
     ros::Subscriber stop_arrived_subscriber_;
